@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
 from common.config import HISTORY_MAX_SEQ, MQ_URL, build_baseline_state, resolve_data_dir
+from common.durable import append_jsonl, atomic_json_write, load_jsonl
 from common.engine import StorageEngine
 from common.http_util import JsonHandler, http_json, start_server
 
@@ -41,15 +42,10 @@ DB_HOST = os.environ.get("DB_HOST", "0.0.0.0")
 DB_PORT = int(os.environ.get("DB_PORT", "8101"))
 DATA_DIR = resolve_data_dir("DB_DATA_DIR", "db")
 CONSUME_INTERVAL = float(os.environ.get("DB_CONSUME_INTERVAL", "0.05"))
-
-
-def atomic_json(path: str, obj: dict) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, ensure_ascii=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+# Coalesced compact-snapshot interval for replicated progress / offline tools.
+# The hot write path itself only appends small WAL records, so this never
+# causes per-request full-state rewrites.
+SNAPSHOT_INTERVAL = float(os.environ.get("DB_SNAPSHOT_INTERVAL", "2.0"))
 
 
 class DbStore:
@@ -59,6 +55,10 @@ class DbStore:
         os.makedirs(data_dir, exist_ok=True)
         self.state_path = os.path.join(data_dir, "db_state.json")
         self.changes_path = os.path.join(data_dir, "changes.jsonl")
+        # Append-only log of business rejections keyed by request id (the
+        # effective-change WAL is changes.jsonl).  Together they rebuild the
+        # in-memory request-id backstop after a kill -9 + restart.
+        self.reject_path = os.path.join(data_dir, "db_reject.jsonl")
 
         self.lock = threading.RLock()
         self.fenced = False
@@ -68,6 +68,9 @@ class DbStore:
         self.idem: dict[str, dict] = {}
         self.queue_offset = 0
         self.changes_count = 0
+        self._state_dirty = False
+        self._snapshot_started = False
+        self._legacy_idem: dict[str, dict] = {}
         self._load()
         self._count_changes()
 
@@ -82,28 +85,111 @@ class DbStore:
             print(f"[db:{self.role}] initialized preset baseline "
                   f"capacity={self.engine.capacity} history_max={self.applied_seq}",
                   flush=True)
-            return
-        try:
-            with open(self.state_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            self.engine = StorageEngine(
-                int(data.get("capacity", baseline["capacity"])),
-                data.get("volumes", baseline["volumes"]),
-            )
-            self.applied_seq = int(data.get("applied_seq", HISTORY_MAX_SEQ))
-            self.seen_seqs = set(int(s) for s in data.get("seen_seqs", []))
-            self.idem = data.get("idem", {}) or {}
-            self.queue_offset = int(data.get("queue_offset", 0))
-            self.fenced = bool(data.get("fenced", False))
-            print(f"[db:{self.role}] restored state applied_seq={self.applied_seq} "
-                  f"seen={len(self.seen_seqs)} idem={len(self.idem)} "
-                  f"offset={self.queue_offset} fenced={self.fenced}", flush=True)
-        except (json.JSONDecodeError, OSError) as exc:
-            print(f"[db:{self.role}] state load failed ({exc}); reseeding baseline",
-                  flush=True)
-            self.engine = StorageEngine(baseline["capacity"], baseline["volumes"])
-            self.applied_seq = HISTORY_MAX_SEQ
-            self._persist()
+        else:
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.engine = StorageEngine(
+                    int(data.get("capacity", baseline["capacity"])),
+                    data.get("volumes", baseline["volumes"]),
+                )
+                self.applied_seq = int(data.get("applied_seq", HISTORY_MAX_SEQ))
+                self.seen_seqs = set(int(s) for s in data.get("seen_seqs", []))
+                # Legacy snapshots embedded the whole idempotency table; keep
+                # it as an immediate in-memory backstop.  The WAL replay below
+                # rebuilds/extends it for the new append-only format.
+                legacy_idem = data.get("idem", {}) or {}
+                if isinstance(legacy_idem, dict):
+                    self.idem.update(legacy_idem)
+                self._legacy_idem = legacy_idem if isinstance(legacy_idem, dict) else {}
+                self.queue_offset = int(data.get("queue_offset", 0))
+                self.fenced = bool(data.get("fenced", False))
+                print(f"[db:{self.role}] restored snapshot applied_seq={self.applied_seq} "
+                      f"seen={len(self.seen_seqs)} idem={len(self.idem)} "
+                      f"offset={self.queue_offset} fenced={self.fenced}", flush=True)
+            except (json.JSONDecodeError, OSError) as exc:
+                print(f"[db:{self.role}] state load failed ({exc}); reseeding baseline",
+                      flush=True)
+                self.engine = StorageEngine(baseline["capacity"], baseline["volumes"])
+                self.applied_seq = HISTORY_MAX_SEQ
+                self._legacy_idem = {}
+                self._persist()
+
+        # Replay the local direct-write WAL.  Each event carries the
+        # authoritative volume_after snapshot; applying in file (== seq) order
+        # is idempotent and brings the engine / high-water / idempotency
+        # records up to the last fsynced commit even if the snapshot is stale
+        # or absent (e.g. after kill -9 before a periodic snapshot).
+        wal_count = 0
+        for ev in load_jsonl(self.changes_path, heal_tail=True):
+            try:
+                seq = int(ev["seq"])
+                vid = int(ev["volume_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            after = ev.get("volume_after")
+            if isinstance(after, list):
+                self.engine.volumes[vid] = [dict(s) for s in after]
+                self.engine._normalize(vid)
+            self.seen_seqs.add(seq)
+            if seq > self.applied_seq:
+                self.applied_seq = seq
+            req_id = ev.get("req_id")
+            if req_id and str(req_id) not in self.idem:
+                self.idem[str(req_id)] = {
+                    "params_key": ev.get("params_key", ""),
+                    "response": ev.get("response"),
+                    "event": ev,
+                }
+            wal_count += 1
+
+        # Replay durable business-rejection records.
+        rej_count = 0
+        durable_rej_ids: set[str] = set()
+        for rec in load_jsonl(self.reject_path, heal_tail=True):
+            req_id = rec.get("req_id")
+            if not req_id:
+                continue
+            req_id = str(req_id)
+            durable_rej_ids.add(req_id)
+            self.idem[req_id] = {
+                "params_key": rec.get("params_key", ""),
+                "response": rec.get("response"),
+            }
+            rej_count += 1
+
+        # Migrate rejection verdicts embedded in an old-format db_state.json
+        # into the append-only reject log so the DB backstop survives restarts
+        # after the snapshot is rewritten in compact form.
+        migrated_rej = 0
+        for req_id, rec in self._legacy_idem.items():
+            req_id = str(req_id)
+            if not isinstance(rec, dict) or rec.get("event") is not None:
+                continue  # effective records are rebuilt from changes.jsonl
+            if req_id in durable_rej_ids:
+                continue
+            resp = rec.get("response")
+            if resp is None:
+                continue
+            try:
+                self.append_rejection(req_id, rec.get("params_key", ""), resp)
+            except OSError as exc:
+                print(f"[db:{self.role}] legacy rejection migration failed for "
+                      f"{req_id}: {exc}", flush=True)
+                continue
+            durable_rej_ids.add(req_id)
+            self.idem[req_id] = {"params_key": rec.get("params_key", ""),
+                                "response": resp}
+            migrated_rej += 1
+        if migrated_rej:
+            print(f"[db:{self.role}] migrated {migrated_rej} legacy rejection "
+                  f"records -> db_reject.jsonl", flush=True)
+
+        if wal_count or rej_count or migrated_rej:
+            print(f"[db:{self.role}] WAL recovery changes={wal_count} "
+                  f"rejections={rej_count} migrated_rej={migrated_rej} "
+                  f"-> applied_seq={self.applied_seq} "
+                  f"seen={len(self.seen_seqs)} idem={len(self.idem)}", flush=True)
 
     def _count_changes(self) -> None:
         if os.path.exists(self.changes_path):
@@ -111,24 +197,58 @@ class DbStore:
                 self.changes_count = sum(1 for line in fh if line.strip())
 
     def _persist(self) -> None:
+        """Write a COMPACT snapshot (mapping + watermarks + fence flag).
+
+        The request idempotency table is not embedded: effective requests are
+        reconstructed from changes.jsonl and rejections from db_reject.jsonl.
+        Keeping the snapshot small means fence/shutdown/periodic writes never
+        amplify with the number of requests.
+        """
         snap = self.engine.snapshot()
-        atomic_json(self.state_path, {
+        atomic_json_write(self.state_path, {
             "role": self.role,
+            "format": 2,
             "capacity": self.engine.capacity,
             "volumes": snap["volumes"],
             "applied_seq": self.applied_seq,
             "seen_seqs": sorted(self.seen_seqs),
-            "idem": self.idem,
             "queue_offset": self.queue_offset,
             "fenced": self.fenced,
         })
+        self._state_dirty = False
+
+    def flush_snapshot(self) -> None:
+        with self.lock:
+            if self._state_dirty:
+                try:
+                    self._persist()
+                except OSError as exc:
+                    print(f"[db:{self.role}] snapshot flush failed: {exc}", flush=True)
+
+    def start_snapshot_flusher(self) -> None:
+        if self._snapshot_started:
+            return
+        self._snapshot_started = True
+
+        def _loop() -> None:
+            while True:
+                time.sleep(SNAPSHOT_INTERVAL)
+                self.flush_snapshot()
+
+        threading.Thread(target=_loop, name=f"db-snapshot-{self.role}",
+                         daemon=True).start()
 
     def append_change_log(self, event: dict) -> None:
-        with open(self.changes_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        append_jsonl(self.changes_path, event, fsync=True)
         self.changes_count += 1
+
+    def append_rejection(self, req_id: str, params_key: str, resp: dict) -> None:
+        append_jsonl(self.reject_path, {
+            "req_id": req_id,
+            "params_key": params_key,
+            "response": resp,
+            "ts": time.time(),
+        }, fsync=True)
 
     # -- snapshots -----------------------------------------------------------
 
@@ -209,7 +329,10 @@ class DbStore:
                     if k in outcome:
                         resp[k] = outcome[k]
                 self.idem[req_id] = {"params_key": params_key, "response": resp}
-                self._persist()
+                # Append-only durability for the rejection verdict; no growing
+                # full-state rewrite on the hot path.
+                self.append_rejection(req_id, params_key, resp)
+                self._state_dirty = True
                 return 200, resp
 
             # Effective change: allocate the global sequence number.
@@ -261,8 +384,11 @@ class DbStore:
             self.applied_seq = seq
             self.idem[req_id] = {"params_key": params_key,
                                  "response": resp, "event": event}
+            # The change log IS the durable WAL: append + fsync before the
+            # response is acknowledged.  A compact snapshot is only coalesced
+            # by the background flusher / fence / shutdown.
             self.append_change_log(event)
-            self._persist()
+            self._state_dirty = True
 
             pub_ok = self._publish_event(event, retries=5)
             if not pub_ok:
@@ -338,7 +464,11 @@ class DbStore:
                 persisted = True
             self.queue_offset = next_offset
             if persisted or messages:
-                self._persist()
+                # Progress is in memory; the compact snapshot flusher persists
+                # it coalesced.  The queue itself is the durable replication
+                # log and replay is idempotent by seq, so no per-batch rewrite
+                # of the growing state file is needed.
+                self._state_dirty = True
 
 
 STORE = DbStore(DB_ROLE, DATA_DIR)
@@ -416,6 +546,7 @@ def main() -> None:
     consumer = threading.Thread(target=STORE.consume_loop,
                                name=f"consumer-{DB_ROLE}", daemon=True)
     consumer.start()
+    STORE.start_snapshot_flusher()
     server = start_server(DbHandler, DB_HOST, DB_PORT)
     print(f"[db:{DB_ROLE}] listening on http://{DB_HOST}:{DB_PORT} "
           f"mq={MQ_URL} data={DATA_DIR}", flush=True)
@@ -423,6 +554,7 @@ def main() -> None:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
+        STORE.flush_snapshot()
         server.shutdown()
 
 

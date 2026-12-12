@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
 from common.config import SEQ_START, resolve_data_dir
+from common.durable import (append_jsonl, atomic_json_write, load_jsonl)
 from common.http_util import JsonHandler, http_json, start_server
 
 MQ_HOST = os.environ.get("MQ_HOST", "0.0.0.0")
@@ -34,15 +35,9 @@ OLDDB_URL = os.environ.get("OLDDB_URL", "http://olddb:8101").rstrip("/")
 NEWDB_URL = os.environ.get("NEWDB_URL", "http://newdb:8102").rstrip("/")
 
 SWITCH_DRAIN_TIMEOUT = float(os.environ.get("SWITCH_DRAIN_TIMEOUT", "30"))
-
-
-def _atomic_json(path: str, obj: dict) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, ensure_ascii=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+# Coalesced flush interval for the in-memory cluster counters (control-plane
+# state such as the routing mode and seq allocator is always persisted inline).
+STATS_FLUSH_INTERVAL = float(os.environ.get("MQ_STATS_FLUSH_INTERVAL", "2.0"))
 
 
 class MqStore:
@@ -51,8 +46,14 @@ class MqStore:
         os.makedirs(data_dir, exist_ok=True)
         self.state_path = os.path.join(data_dir, "state.json")
         self.queue_path = os.path.join(data_dir, "queue.jsonl")
+        # Append-only shared request-idempotency registry (one record per
+        # accepted request).  The legacy state.json embedded the same table;
+        # it is still loaded for backward compatibility with old data dirs.
+        self.idem_path = os.path.join(data_dir, "idem.jsonl")
         self.lock = threading.RLock()
         self.switch_lock = threading.Lock()
+        self._state_dirty = False
+        self._flusher_started = False
 
         self.queue: list[dict] = []
         self._seq_index: dict[int, int] = {}
@@ -60,6 +61,8 @@ class MqStore:
         self.control = {"primary": "old", "epoch": 1, "phase": "serving",
                         "switching_to": None}
         self.idem: dict[str, dict] = {}
+        self._legacy_idem: dict[str, dict] = {}
+        self._jsonl_idem_ids: set[str] = set()
         self.stats = {
             "requests_total": 0,
             "ok_total": 0,
@@ -72,6 +75,8 @@ class MqStore:
         }
         self._load()
         self._load_queue()
+        self._load_idem()
+        self._migrate_legacy_idem()
 
     # -- persistence ---------------------------------------------------------
 
@@ -83,8 +88,16 @@ class MqStore:
             with open(self.state_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             self.seq_next = int(data.get("seq_next", SEQ_START))
-            self.control.update(data.get("control", {}))
-            self.idem = data.get("idem", {}) or {}
+            ctrl = data.get("control")
+            if isinstance(ctrl, dict):
+                self.control.update(ctrl)
+            # Legacy data directories keep the idempotency table inside
+            # state.json; import it once and migrate it into idem.jsonl so it
+            # survives later restarts even after state.json is compacted.
+            legacy_idem = data.get("idem")
+            if isinstance(legacy_idem, dict):
+                self._legacy_idem = legacy_idem
+                self.idem.update(legacy_idem)
             stats = data.get("stats", {}) or {}
             for k, v in stats.items():
                 self.stats[k] = v
@@ -93,29 +106,98 @@ class MqStore:
             self._persist_state()
 
     def _load_queue(self) -> None:
-        if not os.path.exists(self.queue_path):
-            return
-        with open(self.queue_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+        for ev in load_jsonl(self.queue_path, heal_tail=True):
+            try:
                 seq = int(ev["seq"])
-                if seq not in self._seq_index:
-                    self._seq_index[seq] = len(self.queue)
-                    self.queue.append(ev)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if seq not in self._seq_index:
+                self._seq_index[seq] = len(self.queue)
+                self.queue.append(ev)
+
+    def _load_idem(self) -> None:
+        """Replay the append-only idempotency registry (new format)."""
+        for rec in load_jsonl(self.idem_path, heal_tail=True):
+            req_id = rec.get("req_id")
+            if not req_id:
+                continue
+            req_id = str(req_id)
+            self._jsonl_idem_ids.add(req_id)
+            self.idem[req_id] = {
+                "params_key": rec.get("params_key", ""),
+                "response": rec.get("response"),
+                "ts": rec.get("ts", 0.0),
+            }
+        if self.idem:
+            print(f"[mq] restored idempotency registry records={len(self.idem)}",
+                  flush=True)
+
+    def _migrate_legacy_idem(self) -> None:
+        """Copy idem records embedded in an old-format state.json into the
+        append-only idem.jsonl (idempotent: keys already present are skipped)."""
+        migrated = 0
+        for req_id, rec in self._legacy_idem.items():
+            req_id = str(req_id)
+            if req_id in self._jsonl_idem_ids:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            record = {
+                "req_id": req_id,
+                "params_key": rec.get("params_key", ""),
+                "response": rec.get("response"),
+                "ts": rec.get("ts", time.time()),
+            }
+            try:
+                append_jsonl(self.idem_path, record, fsync=True)
+            except OSError as exc:
+                print(f"[mq] legacy idem migration failed for {req_id}: {exc}",
+                      flush=True)
+                continue
+            self._jsonl_idem_ids.add(req_id)
+            self.idem[req_id] = {
+                "params_key": record["params_key"],
+                "response": record["response"],
+                "ts": record["ts"],
+            }
+            migrated += 1
+        if migrated:
+            print(f"[mq] migrated {migrated} legacy idem records -> idem.jsonl",
+                  flush=True)
 
     def _persist_state(self) -> None:
-        _atomic_json(self.state_path, {
+        """Atomically write the *small* control/counter file.
+
+        The growing idempotency table is deliberately excluded: it is an
+        append-only JSONL log now, so this file stays O(control state) and
+        never causes write amplification.
+        """
+        atomic_json_write(self.state_path, {
             "seq_next": self.seq_next,
             "control": self.control,
-            "idem": self.idem,
             "stats": self.stats,
         })
+        self._state_dirty = False
+
+    def flush_stats(self) -> None:
+        with self.lock:
+            if self._state_dirty:
+                try:
+                    self._persist_state()
+                except OSError as exc:
+                    print(f"[mq] stats flush failed: {exc}", flush=True)
+
+    def start_stats_flusher(self) -> None:
+        if self._flusher_started:
+            return
+        self._flusher_started = True
+
+        def _loop() -> None:
+            while True:
+                time.sleep(STATS_FLUSH_INTERVAL)
+                self.flush_stats()
+
+        threading.Thread(target=_loop, name="mq-stats-flush", daemon=True).start()
 
     # -- sequencer -----------------------------------------------------------
 
@@ -123,6 +205,8 @@ class MqStore:
         with self.lock:
             seq = self.seq_next
             self.seq_next += 1
+            # The allocator high-water must be durable before the change is
+            # acknowledged; the file is small so an inline rewrite is cheap.
             self._persist_state()
             return seq
 
@@ -134,10 +218,7 @@ class MqStore:
             if seq in self._seq_index:
                 return {"ok": True, "duplicate": True,
                         "offset": self._seq_index[seq], "seq": seq}
-            with open(self.queue_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            append_jsonl(self.queue_path, event, fsync=True)
             offset = len(self.queue)
             self.queue.append(event)
             self._seq_index[seq] = offset
@@ -175,12 +256,20 @@ class MqStore:
                 if rec.get("params_key") == params_key:
                     return {"state": "exists", "response": rec.get("response")}
                 return {"state": "conflict", "existing_key": rec.get("params_key")}
-            self.idem[req_id] = {
+            record = {
+                "req_id": req_id,
                 "params_key": params_key,
                 "response": response,
                 "ts": time.time(),
             }
-            self._persist_state()
+            # Durable append BEFORE the in-memory table is updated: an
+            # acknowledged retry verdict must survive a kill -9 + restart.
+            append_jsonl(self.idem_path, record, fsync=True)
+            self.idem[req_id] = {
+                "params_key": params_key,
+                "response": response,
+                "ts": record["ts"],
+            }
             return {"state": "saved"}
 
     # -- stats ---------------------------------------------------------------
@@ -189,9 +278,9 @@ class MqStore:
         with self.lock:
             self.stats.setdefault(metric, 0)
             self.stats[metric] = int(self.stats[metric]) + int(n)
-            if metric in ("requests_total", "ok_total", "rejected_total",
-                          "error_total", "idem_replays"):
-                self._persist_state()
+            # Counters are observability only: coalesce their persistence so
+            # high request rates do not rewrite state.json per request.
+            self._state_dirty = True
             return dict(self.stats)
 
     def add_switch(self, record: dict) -> None:
@@ -398,6 +487,7 @@ class MqHandler(JsonHandler):
 
 
 def main() -> None:
+    STORE.start_stats_flusher()
     server = start_server(MqHandler, MQ_HOST, MQ_PORT)
     print(f"[mq] coordinator listening on http://{MQ_HOST}:{MQ_PORT} "
           f"data={DATA_DIR} seq_start={SEQ_START}", flush=True)
@@ -405,6 +495,7 @@ def main() -> None:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
+        STORE.flush_stats()
         server.shutdown()
 
 

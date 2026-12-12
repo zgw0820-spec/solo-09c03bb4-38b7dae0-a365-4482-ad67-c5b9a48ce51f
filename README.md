@@ -247,9 +247,14 @@ python3 tools/reconcile.py --db-url http://127.0.0.1:8101   # 对运行栈核对
 | `MQ_URL/OLDDB_URL/NEWDB_URL/CLIENT_URL/GW_URLS` | 容器 DNS | 各角色上游地址 |
 | `DB_DATA_DIR/MQ_DATA_DIR/REPORT_PATH` | `/data/...` | 持久化路径（命名卷） |
 
-数据持久化：MQ `state.json`（发号器/控制面/幂等表/计数）+ `queue.jsonl`
-（只追加队列）；每个 DB `db_state.json`（引擎快照/去重集合/幂等/消费偏移）+
-`changes.jsonl`（本库直写变更日志）；client `report.json`。
+数据持久化（低写放大设计，见第 9 节）：MQ 端 `state.json` 只保存小型控制面
+（发号高水位 / 切流控制 / 聚合计数），`queue.jsonl` 为只追加全局变更队列，
+请求幂等登记表落在只追加的 `idem.jsonl`；每个 DB 的 `db_state.json` 是紧凑
+快照（映射 / 去重序号集 / 消费偏移 / 栅栏位，不含逐请求大表），本库生效变更
+的 WAL 是 `changes.jsonl`，业务拒收裁决追加在 `db_reject.jsonl`。所有追加
+记录均单行 JSON + `flush+fsync`，快照走 `tmp+fsync+rename` 原子替换；
+启动时重放 WAL / JSONL 恢复，且能导入旧版 `state.json` / `db_state.json`
+内嵌的幂等表（一次性迁移到 JSONL）。client 报告写 `report.json`。
 
 ---
 
@@ -263,6 +268,7 @@ python3 tools/reconcile.py --db-url http://127.0.0.1:8101   # 对运行栈核对
 ├── common/
 │   ├── config.py               # 池容量/预置区段/历史高水位/网络默认值
 │   ├── engine.py               # 段数学：alloc/free、合并、拆分、重放、核对
+│   ├── durable.py              # 低写放大持久化：原子小快照 + 只追加 JSONL WAL
 │   └── http_util.py            # JSON HTTP 客户端 + ThreadingHTTPServer 基类
 ├── services/
 │   ├── mq/server.py            # 队列 + 发号器 + 幂等登记 + 切流编排 + 计数
@@ -286,5 +292,54 @@ python3 tools/reconcile.py --db-url http://127.0.0.1:8101   # 对运行栈核对
   （栅栏协议）；最终以队列重放为唯一权威对账。
 - 若 `docker compose logs client` 中报告 `ok=false`，报告 `checks` 会列出失败项与
   细节；本机可用 `./verify.sh` 复现，并查看 `/tmp/gsb-e2e-*/logs/*.log` 各容器日志尾部。
+
+---
+
+## 10. 写放大治理与 80 / 800 轮预算
+
+运维反复对卷 1 逻辑块 16 做「分配一块 → 再申请同一块被 `LOGICAL_OCCUPIED`
+拒收 → 回收」时，每轮映射都回到预置基线，但旧实现每次受理都把**不断膨胀的
+完整状态 JSON**（MQ `state.json` 内嵌全量幂等表与计数、DB `db_state.json`
+内嵌全量幂等记录/去重集）经 `tmp + rename` 整体覆写，拒收与统计调用也触发
+同样的全量落盘，写盘量随轮次平方增长。
+
+治理后的持久化模型（`common/durable.py`）：
+
+- 热路径只做**单行追加 + fsync**：MQ `queue.jsonl`（生效变更）、MQ
+  `idem.jsonl`（每请求原始裁决）、DB `changes.jsonl`（本库生效 WAL）、
+  DB `db_reject.jsonl`（拒收裁决）；每条记录定长量级，单轮字节数恒定。
+- `state.json` / `db_state.json` 退化为**小型紧凑快照**（发号高水位、控制面、
+  映射、序号集、偏移、栅栏位），仅在首启、栅栏/解冻、进程退出和按时间合并
+  （默认 2s，仅在脏时）时写入；统计计数改为内存聚合 + 合并落盘。
+- 崩溃安全不变：被确认的请求在响应前其 WAL/幂等记录已 `fsync`；追加日志尾部
+  撕裂行在加载时自愈；重启按 WAL + 队列重放重建。旧版数据目录（内嵌幂等表的
+  `state.json` / `db_state.json`）首启时自动迁移到 JSONL，接口与报文完全不变。
+
+规定动作与计量窗口（与验收一致）：全新预置池，每轮三笔请求各用不同的 8 位
+数字串请求号 —— `alloc vol=1 ls=16 len=1`（与基线 `[0,16)->[0,16)` 双邻接合并为
+`[0,17)->[0,17)`，返回 `physical_start=16`）→ 同参 `alloc` 必被
+`LOGICAL_OCCUPIED` 拒收 → `free vol=1 ls=16 len=1` 精确裁回基线；从首笔请求到
+old/new 两库 `applied_seq` 与消费偏移追平队列高水位为止，统计 mq/old/new 三个
+数据目录内**所有 write 载荷字节**（`*.tmp` 临时文件与覆盖写均计入）。
+
+本机 Python 3.11 纯标准库六进程拓扑实测（OS 层 write 计数）：
+
+| 轮数 | 累计写入 | 预算 | 结论 |
+|---|---|---|---|
+| 80 | ≈ 0.66 MiB（基线全量覆写实现 ≈ 174 MiB） | ≤ 16 MiB | 约 24× 余量 |
+| 800 | ≈ 6.9 MiB | ≤ 80 轮的 15 倍（实测比值 ≈ 10.5） | 线性增长 |
+
+附带验收全部通过：80/800 轮功能断言 0 失败；240/2400 笔换网关原号重试的完整
+裁决（含已腾空后的原拒收）逐字节一致、队列零增长；`kill -9` 三库队列后连续
+重启两次再经网页切库，主库映射与最新变更号与停机前一致；200 操作 / 8 线程
+混发中三次切库/回退全部成功、系统错误 0、变更号连续唯一、两库核对差额 0；
+旧版数据目录可直接启动并完成迁移、切库与核对。
+
+可复现的协议驱动（自带纯 Python 写计数，无需 Docker / 编译器）：
+
+```bash
+python3 scripts/write_amp_bench.py --rounds 80
+python3 scripts/write_amp_bench.py --rounds 800
+```
 - 想从零再看一次完整演练：`docker compose down -v && docker compose up --build -d`，
   然后等待 client 日志出现 `[scenario] DONE ok=True`。
